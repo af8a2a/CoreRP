@@ -55,6 +55,7 @@ struct MaterialPoolParamSet
 };
 
 static const float3 invalidRadiance = float3(-1.0f, -1.0f, -1.0f);
+static const float alphaCutoutThreshold = 0.5f;
 
 struct RadianceSample
 {
@@ -137,13 +138,46 @@ UnifiedRT::Hit TraceRayClosestHit(
     uint dispatchThreadIndex,
     uint groupThreadIndex,
     UnifiedRT::RayTracingAccelStruct accelStruct,
-    UnifiedRT::Ray ray)
+    UnifiedRT::Ray ray,
+    StructuredBuffer<MaterialPool::MaterialEntry> materialEntries,
+    Texture2DArray<float4> albedoTextures,
+    SamplerState albedoSampler,
+    float atlasTexelSize)
 {
     const uint instanceMask = 0xFFFFFFFF;
+#if defined(SURFACE_CACHE_PATH_TRACING_TRANSPARENCY_MODE_CUTOUTS)
+    UNIFIED_RT_RAY_QUERY_TYPE(UnifiedRT::kRayFlagNone) rayQuery;
+    UNIFIED_RT_INIT_RAY_QUERY(UnifiedRT::kRayFlagNone, rayQuery, dispatchThreadIndex, groupThreadIndex, accelStruct, UnifiedRT::kRayFlagNone, instanceMask, ray);
+
+    while (rayQuery.Proceed())
+    {
+        if (rayQuery.CandidateType() != UnifiedRT::kCandidateNonOpaqueTriangle)
+            continue;
+
+        // Fetch candidate hit info
+        const uint candidateInstanceID = rayQuery.CandidateInstanceID();
+        const uint candidatePrimitiveIndex = rayQuery.CandidatePrimitiveIndex();
+        const float2 candidateUvBarycentrics = rayQuery.CandidateTriangleBarycentrics();
+        const UnifiedRT::InstanceData hitInstance = UnifiedRT::GetInstance(candidateInstanceID);
+        const int geometryIndex = g_AccelStructInstanceList[candidateInstanceID].geometryIndex;
+        const UnifiedRT::HitGeomAttributes attributes = UnifiedRT::FetchHitGeomAttributes(
+            geometryIndex,
+            candidatePrimitiveIndex,
+            candidateUvBarycentrics,
+            UnifiedRT::kGeomAttribTexCoord0 | UnifiedRT::kGeomAttribTexCoord1);
+
+        // Check if we must continue the ray based on alpha
+        const MaterialPool::MaterialEntry matEntry = materialEntries[hitInstance.userMaterialID];
+        const float alpha = MaterialPool::LoadAlbedo(matEntry, albedoTextures, albedoSampler, atlasTexelSize, attributes.uv0, attributes.uv1).a;
+        if (alpha > alphaCutoutThreshold)
+            rayQuery.CommitNonOpaqueTriangleHit();
+    }
+#elif defined(SURFACE_CACHE_PATH_TRACING_TRANSPARENCY_MODE_OPAQUES_ONLY)
     UNIFIED_RT_RAY_QUERY_TYPE(UnifiedRT::kRayFlagForceOpaque) rayQuery;
     UNIFIED_RT_INIT_RAY_QUERY(UnifiedRT::kRayFlagForceOpaque, rayQuery, dispatchThreadIndex, groupThreadIndex, accelStruct, UnifiedRT::kRayFlagNone, instanceMask, ray);
 
     rayQuery.Proceed();
+#endif
 
     UnifiedRT::Hit hitResult = UnifiedRT::Hit::Invalid();
     if (rayQuery.CommittedStatus() == UnifiedRT::kCommittedTriangleHit)
@@ -158,103 +192,99 @@ UnifiedRT::Hit TraceRayClosestHit(
     return hitResult;
 }
 
-RadianceSample SamplePunctualLightBounceRadiance(
+RadianceSample EvaluateUnshadowedPunctualLightSampleBounceRadiance(
+    StructuredBuffer<PunctualLight> lights,
+    PunctualLightSample punctualLightSample,
+    float3 position,
+    float3 normal,
+    float3 reconnectionRayOrigin)
+{
+    RadianceSample result = (RadianceSample)0;
+
+    const float epsilon = 0.01f;
+    const float planeDistance = dot(normal, punctualLightSample.hitPos - position);
+    if (epsilon < planeDistance) // Light sample hit point must be "in front" of the patch.
+    {
+        const float reconnectionDistance = distance(reconnectionRayOrigin, punctualLightSample.hitPos);
+        const float reciprocalReconnectionDistance = rcp(reconnectionDistance);
+
+        const PunctualLight light = lights[punctualLightSample.lightIndex];
+        result.direction = normalize(punctualLightSample.hitPos - position);
+        #if 0 // readable version
+        const float distanceSquared = Square(punctualLightSample.distance);
+        const float rangeWindow = SmoothPunctualLightRangeWindow(light.range, distanceSquared);
+        float angularAttenuation = 1.0f;
+        if (IsSpotLight(light.cosOuterAngle))
+            angularAttenuation = SmoothSpotLightAngleAttenuation(light.direction, punctualLightSample.rayDirection, light.angleAttenuationValue1, light.angleAttenuationValue2);
+
+        const float bounceCosTerm = dot(-punctualLightSample.rayDirection, punctualLightSample.hitNormal);
+        const float bounceSolidAngleToAreaJacobian = 1.0f / distanceSquared; // To integrate over punctual light we must switch to area measure.
+        const float3 brdf = punctualLightSample.hitAlbedo * INV_PI;
+        const float3 punctualLightBouncedRadiance = bounceCosTerm * bounceSolidAngleToAreaJacobian * light.intensity * brdf;
+
+        // We transform from patch solid angle measure to (common) surface area measure to punctual light solid angle measure.
+        const float patchSolidAngleToBounceAreaJacobian = max(0.0f, dot(-result.direction, punctualLightSample.hitNormal)) / (reconnectionDistance * reconnectionDistance);
+        const float bounceAreaToLightSolidAngleJacobian = distanceSquared / dot(-punctualLightSample.rayDirection, punctualLightSample.hitNormal);
+        const float patchSolidAngleToLightSolidAngleJacobian = patchSolidAngleToBounceAreaJacobian * bounceAreaToLightSolidAngleJacobian;
+
+        if (isfinite(bounceSolidAngleToAreaJacobian) && isfinite(patchSolidAngleToBounceAreaJacobian))
+            result.radianceOverDensity = punctualLightBouncedRadiance * patchSolidAngleToLightSolidAngleJacobian * punctualLightSample.reciprocalDensity * rangeWindow * angularAttenuation;
+        #else // optimized version
+        if (isfinite(reciprocalReconnectionDistance))
+        {
+            const float distanceSquared = Square(punctualLightSample.distance);
+            const float rangeWindow = SharpPunctualLightRangeWindow(light.range, distanceSquared);
+
+            float angularAttenuation = 1.0f;
+            if (IsSpotLight(light.cosOuterAngle))
+                angularAttenuation = SharpSpotLightAngleAttenuation(light.direction, punctualLightSample.rayDirection, light.angleAttenuationValue1, light.angleAttenuationValue2);
+
+            result.radianceOverDensity =
+                INV_PI * max(0.0f, dot(-result.direction, punctualLightSample.hitNormal)) *
+                punctualLightSample.reciprocalDensity *
+                light.intensity * punctualLightSample.hitAlbedo *
+                Square(reciprocalReconnectionDistance * rangeWindow * angularAttenuation);
+        }
+        #endif
+    }
+
+    return result;
+}
+
+bool RejectPunctualLightSample(
     uint dispatchThreadIndex,
     uint groupThreadIndex,
     UnifiedRT::RayTracingAccelStruct accelStruct,
     MaterialPoolParamSet matPoolParams,
-    StructuredBuffer<PunctualLight> lights,
-    StructuredBuffer<PunctualLightSample> punctualLightSamples,
-    uint punctualLightSampleCount,
-    float uniformRand,
+    float3 hitPos,
+    uint hitInstanceId,
+    uint hitPrimitiveIndex,
     float3 position,
-    float3 normal,
-    float additionalRayOffset)
+    float3 reconnectionRayOrigin,
+    out bool discardSample)
 {
-    RadianceSample result = (RadianceSample)0;
+    UnifiedRT::Ray reconnectionRay;
+    reconnectionRay.origin = reconnectionRayOrigin;
+    reconnectionRay.direction = normalize(hitPos - position);
+    reconnectionRay.tMin = 0;
+    reconnectionRay.tMax = FLT_MAX;
+    UnifiedRT::Hit reconnectionResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, reconnectionRay, matPoolParams.materialEntries, matPoolParams.albedoTextures, matPoolParams.albedoSampler, matPoolParams.atlasTexelSize);
 
-    PunctualLightSample punctualLightSample = punctualLightSamples[min(uniformRand * punctualLightSampleCount, punctualLightSampleCount - 1)];
-    if (punctualLightSample.HasHit())
+    bool reconnectionOccluded = false;
+    discardSample = !reconnectionResult.IsValid();
+    if (!discardSample)
     {
-        const float epsilon = 0.01f;
-        const float planeDistance = dot(normal, punctualLightSample.hitPos - position);
-        if (epsilon < planeDistance) // Light sample hit point must be "in front" of the patch.
-        {
-            UnifiedRT::Ray reconnectionRay;
-            reconnectionRay.origin = OffsetRayOrigin(position, normal, additionalRayOffset);
-            reconnectionRay.direction = normalize(punctualLightSample.hitPos - position);
-            reconnectionRay.tMin = 0;
-            reconnectionRay.tMax = FLT_MAX;
-            UnifiedRT::Hit reconnectionResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, reconnectionRay);
+        const UnifiedRT::InstanceData hitInstance = UnifiedRT::GetInstance(reconnectionResult.instanceID);
+        const MaterialPool::MaterialEntry matEntry = matPoolParams.materialEntries[hitInstance.userMaterialID];
+        const bool materialUsesDoubleSidedGI = MaterialPool::UsesDoubleSidedGI(matEntry.flags);
+        discardSample = !IsValidSample(reconnectionResult.isFrontFace, materialUsesDoubleSidedGI);
 
-            if (!reconnectionResult.IsValid())
-            {
-                result.MarkInvalid();
-            }
-            else
-            {
-                const UnifiedRT::InstanceData hitInstance = UnifiedRT::GetInstance(reconnectionResult.instanceID);
-                const MaterialPool::MaterialEntry matEntry = matPoolParams.materialEntries[hitInstance.userMaterialID];
-                const bool materialUsesDoubleSidedGI = MaterialPool::UsesDoubleSidedGI(matEntry.flags);
-
-                if (!IsValidSample(reconnectionResult.isFrontFace, materialUsesDoubleSidedGI))
-                {
-                    result.MarkInvalid();
-                }
-                else if (reconnectionResult.instanceID == punctualLightSample.hitInstanceId &&
-                    reconnectionResult.primitiveIndex == punctualLightSample.hitPrimitiveIndex)
-                {
-                    const PunctualLight light = lights[punctualLightSample.lightIndex];
-                    result.direction = reconnectionRay.direction;
-                    #if 0 // readable version
-                    const float distanceSquared = Square(punctualLightSample.distance);
-                    const float rangeWindow = SmoothPunctualLightRangeWindow(light.range, distanceSquared);
-                    float angularAttenuation = 1.0f;
-                    if (IsSpotLight(light.cosOuterAngle))
-                        angularAttenuation = SmoothSpotLightAngleAttenuation(light.direction, punctualLightSample.rayDirection, light.angleAttenuationValue1, light.angleAttenuationValue2);
-
-                    const float bounceCosTerm = dot(-punctualLightSample.rayDirection, punctualLightSample.hitNormal);
-                    const float bounceSolidAngleToAreaJacobian = 1.0f / distanceSquared; // To integrate over punctual light we must switch to area measure.
-                    const float3 brdf = punctualLightSample.hitAlbedo * INV_PI;
-                    const float3 punctualLightBouncedRadiance = bounceCosTerm * bounceSolidAngleToAreaJacobian * light.intensity * brdf;
-
-                    // We transform from patch solid angle measure to (common) surface area measure to punctual light solid angle measure.
-                    const float patchSolidAngleToBounceAreaJacobian = max(0.0f, dot(-reconnectionRay.direction, punctualLightSample.hitNormal)) / (reconnectionResult.hitDistance * reconnectionResult.hitDistance);
-                    const float bounceAreaToLightSolidAngleJacobian = distanceSquared / dot(-punctualLightSample.rayDirection, punctualLightSample.hitNormal);
-                    const float patchSolidAngleToLightSolidAngleJacobian = patchSolidAngleToBounceAreaJacobian * bounceAreaToLightSolidAngleJacobian;
-
-                    if (isfinite(bounceSolidAngleToAreaJacobian) && isfinite(patchSolidAngleToBounceAreaJacobian))
-                        result.radianceOverDensity = punctualLightBouncedRadiance * patchSolidAngleToLightSolidAngleJacobian * punctualLightSample.reciprocalDensity * rangeWindow * angularAttenuation;
-                    else
-                        result.MarkInvalid();
-                    #else // optimized version
-                    const float reciprocalReconnectionDistance = rcp(reconnectionResult.hitDistance);
-                    if (isfinite(reciprocalReconnectionDistance))
-                    {
-                        const float distanceSquared = Square(punctualLightSample.distance);
-                        const float rangeWindow = SharpPunctualLightRangeWindow(light.range, distanceSquared);
-
-                        float angularAttenuation = 1.0f;
-                        if (IsSpotLight(light.cosOuterAngle))
-                            angularAttenuation = SharpSpotLightAngleAttenuation(light.direction, punctualLightSample.rayDirection, light.angleAttenuationValue1, light.angleAttenuationValue2);
-
-                        result.radianceOverDensity =
-                            INV_PI * max(0.0f, dot(-reconnectionRay.direction, punctualLightSample.hitNormal)) *
-                            punctualLightSample.reciprocalDensity *
-                            light.intensity * punctualLightSample.hitAlbedo *
-                            Square(reciprocalReconnectionDistance * rangeWindow * angularAttenuation);
-                    }
-                    else
-                    {
-                        result.MarkInvalid();
-                    }
-                    #endif
-                }
-            }
-        }
+        reconnectionOccluded =
+            reconnectionResult.instanceID != hitInstanceId ||
+            reconnectionResult.primitiveIndex != hitPrimitiveIndex;
     }
 
-    return result;
+    return discardSample || reconnectionOccluded;
 }
 
 // Represents a specific sample on an emissive triangle.
@@ -341,7 +371,15 @@ EmissiveTriangleSample SampleEmissiveTriangles(
         const float2 uv1 = bary0 * tri.v0.uv1 + bary1 * tri.v1.uv1 + bary2 * tri.v2.uv1;
 
         const MaterialPool::MaterialEntry matEntry = matPoolParams.materialEntries[instance.userMaterialID];
-        const float3 emission = MaterialPool::LoadEmission(matEntry, matPoolParams.emissionTextures, matPoolParams.emissionSampler, matPoolParams.atlasTexelSize, uv0, uv1);
+        float3 emission = MaterialPool::LoadEmission(matEntry, matPoolParams.emissionTextures, matPoolParams.emissionSampler, matPoolParams.atlasTexelSize, uv0, uv1);
+#if defined(SURFACE_CACHE_PATH_TRACING_TRANSPARENCY_MODE_CUTOUTS)
+        if (MaterialPool::IsTransmissive(matEntry.flags))
+        {
+            const float alpha = MaterialPool::LoadAlbedo(matEntry, matPoolParams.albedoTextures, matPoolParams.albedoSampler, matPoolParams.atlasTexelSize, uv0, uv1).a;
+            if (alpha <= alphaCutoutThreshold)
+                emission = 0.0f;
+        }
+#endif
 
         emissiveSample.pos = bary0 * tri.w0 + bary1 * tri.w1 + bary2 * tri.w2;
         emissiveSample.normal = crossProduct * instance.localToWorldDetSign / doubleArea;
@@ -407,7 +445,7 @@ RadianceSample EstimateIncomingRadianceFromEmissiveTriangles(
             shadowRay.direction = shadowRayDirection;
             shadowRay.tMin = 0;
             shadowRay.tMax = distanceToLight * (1.0f - epsilon); // Just a bit shorter than the real distance
-            UnifiedRT::Hit shadowHit = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, shadowRay);
+            UnifiedRT::Hit shadowHit = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, shadowRay, matPoolParams.materialEntries, matPoolParams.albedoTextures, matPoolParams.albedoSampler, matPoolParams.atlasTexelSize);
             if (shadowHit.IsValid())
             {
                 const UnifiedRT::InstanceData hitInstance = UnifiedRT::GetInstance(shadowHit.instanceID);
@@ -447,6 +485,7 @@ float3 OutgoingDirectionalBounceAndMultiBounceRadiance(
     uint dispatchThreadIndex,
     uint groupThreadIndex,
     UnifiedRT::RayTracingAccelStruct accelStruct,
+    MaterialPoolParamSet matPoolParams,
     float3 dirLightDirection,
     float3 dirLightIntensity,
     bool multiBounce,
@@ -469,7 +508,7 @@ float3 OutgoingDirectionalBounceAndMultiBounceRadiance(
             shadowRay.tMin = 0;
             shadowRay.tMax = FLT_MAX;
 
-            UnifiedRT::Hit hitResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, shadowRay);
+            UnifiedRT::Hit hitResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, shadowRay, matPoolParams.materialEntries, matPoolParams.albedoTextures, matPoolParams.albedoSampler, matPoolParams.atlasTexelSize);
             if (!hitResult.IsValid())
             {
                 radiance += dirLightIntensity * dot(-dirLightDirection, normal);
@@ -517,7 +556,7 @@ float3 IncomingEnvironmentAndDirectionalBounceAndMultiBounceAndEmissionRadiance(
     bool enablePatchAllocation,
     uint frameIndex)
 {
-    UnifiedRT::Hit hitResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, ray);
+    UnifiedRT::Hit hitResult = TraceRayClosestHit(dispatchThreadIndex, groupThreadIndex, accelStruct, ray, matPoolParams.materialEntries, matPoolParams.albedoTextures, matPoolParams.albedoSampler, matPoolParams.atlasTexelSize);
     float3 radiance;
     if (hitResult.IsValid())
     {
@@ -555,6 +594,7 @@ float3 IncomingEnvironmentAndDirectionalBounceAndMultiBounceAndEmissionRadiance(
                 dispatchThreadIndex,
                 groupThreadIndex,
                 accelStruct,
+                matPoolParams,
                 dirLightDirection,
                 dirLightIntensity,
                 multiBounce,

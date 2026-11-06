@@ -180,7 +180,9 @@ namespace UnityEngine.Rendering
         public bool BouncePatchAllocation;
         public uint SampleCount;
         public uint WarmUpSampleMultiplier;
+        public uint PunctualLightCandidateCount;
         public bool DistanceFallback;
+        public bool AlphaCutouts;
     }
 
     internal struct SurfaceCachePatchFilteringParameterSet
@@ -194,6 +196,9 @@ namespace UnityEngine.Rendering
 
     internal class SurfaceCacheResourceSet
     {
+        internal const string OpaquesOnlyKeyword = "SURFACE_CACHE_PATH_TRACING_TRANSPARENCY_MODE_OPAQUES_ONLY";
+        internal const string CutoutsKeyword = "SURFACE_CACHE_PATH_TRACING_TRANSPARENCY_MODE_CUTOUTS";
+
         internal RayTracingBackend RayTracingBackend;
 
         internal ComputeShader ScrollingShader;
@@ -216,10 +221,14 @@ namespace UnityEngine.Rendering
         internal ComputeShader EstimationShader;
         internal int EstimationKernel;
         internal uint EstimationKernelGroupSize;
+        internal LocalKeyword EstimationOpaquesOnlyKeyword;
+        internal LocalKeyword EstimationCutoutsKeyword;
 
         internal ComputeShader PunctualLightSamplingShader;
         internal int PunctualLightSamplingKernel;
         internal uint PunctualLightSamplingKernelGroupSize;
+        internal LocalKeyword PunctualLightSamplingOpaquesOnlyKeyword;
+        internal LocalKeyword PunctualLightSamplingCutoutsKeyword;
 
         internal ComputeShader SpatialFilteringShader;
         internal int SpatialFilteringKernel;
@@ -275,11 +284,19 @@ namespace UnityEngine.Rendering
 
             EstimationShader = estimationShader;
             EstimationKernel = estimationShader.FindKernel(rtBackend == RayTracingBackend.Compute ? "EstimateCompute" : "EstimateHardware");
+            EstimationOpaquesOnlyKeyword = new LocalKeyword(EstimationShader, OpaquesOnlyKeyword);
+            EstimationCutoutsKeyword = new LocalKeyword(EstimationShader, CutoutsKeyword);
+            EstimationShader.EnableKeyword(EstimationOpaquesOnlyKeyword);
             EstimationShader.GetKernelThreadGroupSizes(EstimationKernel, out EstimationKernelGroupSize, out _, out _);
+            EstimationShader.DisableKeyword(EstimationOpaquesOnlyKeyword);
 
             PunctualLightSamplingShader = punctualLightSamplingShader;
             PunctualLightSamplingKernel = PunctualLightSamplingShader.FindKernel(rtBackend == RayTracingBackend.Compute ? "SamplePunctualLightsCompute" : "SamplePunctualLightsHardware");
+            PunctualLightSamplingOpaquesOnlyKeyword = new LocalKeyword(PunctualLightSamplingShader, OpaquesOnlyKeyword);
+            PunctualLightSamplingCutoutsKeyword = new LocalKeyword(PunctualLightSamplingShader, CutoutsKeyword);
+            PunctualLightSamplingShader.EnableKeyword(PunctualLightSamplingOpaquesOnlyKeyword);
             PunctualLightSamplingShader.GetKernelThreadGroupSizes(PunctualLightSamplingKernel, out PunctualLightSamplingKernelGroupSize, out _, out _);
+            PunctualLightSamplingShader.DisableKeyword(PunctualLightSamplingOpaquesOnlyKeyword);
 
             GlobalProbeShader = globalProbeShader;
             GlobalProbeKernel = globalProbeShader.FindKernel("Update");
@@ -298,8 +315,11 @@ namespace UnityEngine.Rendering
     internal class SurfaceCache : IDisposable
     {
         public const uint CascadeMax = 8;
+        public const uint SamplesPerPunctualLight = 16;
+        public const int PunctualLightSampleSize = sizeof(float) * 17;
 
-        private readonly GraphicsBuffer _punctualLightSamples;
+        private GraphicsBuffer _punctualLightSamples;
+        private uint _punctualLightSampleCount;
         private readonly SurfaceCachePatchList _patches;
         private readonly SurfaceCachePatchAllocationRequestList _patchAllocationRequests;
         private readonly SurfaceCacheVolume _volume;
@@ -322,6 +342,7 @@ namespace UnityEngine.Rendering
         float _globalProbeEnvIntensity = -1.0f;
 
         public GraphicsBuffer PunctualLightSamples => _punctualLightSamples;
+        public uint PunctualLightSampleCount => _punctualLightSampleCount;
         public SurfaceCachePatchList Patches => _patches;
         public SurfaceCacheVolume Volume => _volume;
         public SurfaceCacheRingConfig RingConfig => _ringConfig;
@@ -385,9 +406,11 @@ namespace UnityEngine.Rendering
             internal ComputeShader EstimationShader;
             internal int EstimationKernelIndex;
             internal uint EstimationKernelGroupSize;
+            internal LocalKeyword EstimationTransparencyModeKeyword;
             internal ComputeShader PunctualLightSamplingShader;
             internal int PunctualLightSamplingKernelIndex;
             internal uint PunctualLightSamplingKernelGroupSize;
+            internal LocalKeyword PunctualLightSamplingTransparencyModeKeyword;
             internal GraphicsBuffer RingConfigBuffer;
             internal GraphicsBuffer PatchIrradiances;
             internal GraphicsBuffer PatchGeometries;
@@ -415,6 +438,7 @@ namespace UnityEngine.Rendering
             internal uint RingConfigOffset;
             internal uint SampleCount;
             internal uint WarmUpSampleMultiplier;
+            internal uint PunctualLightCandidateCount;
             internal uint VolumeSpatialResolution;
             internal float VolumeVoxelMinSize;
             internal bool PatchWarpingEnabled;
@@ -499,6 +523,7 @@ namespace UnityEngine.Rendering
             public static readonly int _DirectionalLightIntensity = Shader.PropertyToID("_DirectionalLightIntensity");
             public static readonly int _MaterialAtlasTexelSize = Shader.PropertyToID("_MaterialAtlasTexelSize");
             public static readonly int _PunctualLightCount = Shader.PropertyToID("_PunctualLightCount");
+            public static readonly int _SamplesPerPunctualLight = Shader.PropertyToID("_SamplesPerPunctualLight");
             public static readonly int _GlobalProbe = Shader.PropertyToID("_GlobalProbe");
             public static readonly int _EmissionTextures = Shader.PropertyToID("_EmissionTextures");
             public static readonly int _VolumeTargetPos = Shader.PropertyToID("_VolumeTargetPos");
@@ -509,6 +534,7 @@ namespace UnityEngine.Rendering
             public static readonly int _VolumeCascadeCount = Shader.PropertyToID("_VolumeCascadeCount");
             public static readonly int _SampleCount = Shader.PropertyToID("_SampleCount");
             public static readonly int _WarmUpSampleMultiplier = Shader.PropertyToID("_WarmUpSampleMultiplier");
+            public static readonly int _PunctualLightCandidateCount = Shader.PropertyToID("_PunctualLightCandidateCount");
             public static readonly int _MultiBounce = Shader.PropertyToID("_MultiBounce");
             public static readonly int _VolumeVoxelMinSize = Shader.PropertyToID("_VolumeVoxelMinSize");
             public static readonly int _PatchWarping = Shader.PropertyToID("_PatchWarping");
@@ -551,7 +577,6 @@ namespace UnityEngine.Rendering
             Debug.Assert(volParams.CascadeCount != 0);
             Debug.Assert(volParams.CascadeCount <= CascadeMax);
 
-            const uint punctualLightSampleCount = 128;
             const uint patchCapacity = 65536; // Must match HLSL side constant.
             Debug.Assert((UInt64)4294967296 % (UInt64)patchCapacity == 0, "Patch Capacity must be a divisor of 2^32."); // This property is required by the HLSL side ring buffer allocation logic.
 
@@ -560,7 +585,8 @@ namespace UnityEngine.Rendering
             _ringConfig = new SurfaceCacheRingConfig();
             _patches = new SurfaceCachePatchList(patchCapacity);
             _patchAllocationRequests = new SurfaceCachePatchAllocationRequestList();
-            _punctualLightSamples = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (int)punctualLightSampleCount, sizeof(float) * 17);
+            _punctualLightSamples = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, PunctualLightSampleSize);
+            _punctualLightSampleCount = 0;
 
             {
                 // When the global probe is turned off we theoretically do not need this buffer.
@@ -604,6 +630,19 @@ namespace UnityEngine.Rendering
         public void SetPatchWarpingEnabled(bool enabled)
         {
             _volume.PatchWarpingEnabled = enabled;
+        }
+
+        public void EnsurePunctualLightSampleBufferCapacity(uint lightCount)
+        {
+            _punctualLightSampleCount = lightCount * SamplesPerPunctualLight;
+            bool grow = _punctualLightSampleCount > _punctualLightSamples.count;
+            bool shrink = _punctualLightSampleCount * 4 < _punctualLightSamples.count;
+            if (grow || shrink)
+            {
+                int newCapacity = Mathf.NextPowerOfTwo((int)Math.Max(_punctualLightSampleCount, 1u));
+                _punctualLightSamples.Dispose();
+                _punctualLightSamples = new GraphicsBuffer(GraphicsBuffer.Target.Structured, newCapacity, PunctualLightSampleSize);
+            }
         }
 
         public void RecordPreparation(RenderGraph renderGraph, uint frameIdx)
@@ -739,15 +778,19 @@ namespace UnityEngine.Rendering
 
         private void RecordEstimation(RenderGraph renderGraph, uint frameIdx, SurfaceCacheWorld world)
         {
+            EnsurePunctualLightSampleBufferCapacity(world.GetPunctualLightCount());
+
             using (var builder = renderGraph.AddUnsafePass("Surface Cache Estimation", out EstimationPassData passData))
             {
                 passData.PatchCapacity = Patches.Capacity;
                 passData.EstimationShader = _resources.EstimationShader;
                 passData.EstimationKernelIndex = _resources.EstimationKernel;
                 passData.EstimationKernelGroupSize = _resources.EstimationKernelGroupSize;
+                passData.EstimationTransparencyModeKeyword = _estimationParams.AlphaCutouts ? _resources.EstimationCutoutsKeyword : _resources.EstimationOpaquesOnlyKeyword;
                 passData.PunctualLightSamplingShader = _resources.PunctualLightSamplingShader;
                 passData.PunctualLightSamplingKernelIndex = _resources.PunctualLightSamplingKernel;
                 passData.PunctualLightSamplingKernelGroupSize = _resources.PunctualLightSamplingKernelGroupSize;
+                passData.PunctualLightSamplingTransparencyModeKeyword = _estimationParams.AlphaCutouts ? _resources.PunctualLightSamplingCutoutsKeyword : _resources.PunctualLightSamplingOpaquesOnlyKeyword;
                 passData.PatchAllocationRequestCount = _patchAllocationRequests.Count;
                 passData.PatchAllocationRequests = _patchAllocationRequests.Requests;
                 passData.RingConfigBuffer = RingConfig.Buffer;
@@ -755,7 +798,7 @@ namespace UnityEngine.Rendering
                 passData.PatchGeometries = Patches.Geometries;
                 passData.PatchStatistics = Patches.Statistics;
                 passData.PunctualLightSamples = PunctualLightSamples;
-                passData.PunctualLightSampleCount = (uint)PunctualLightSamples.count;
+                passData.PunctualLightSampleCount = PunctualLightSampleCount;
                 passData.World = world;
                 passData.CellPatchIndices = Volume.CellPatchIndices;
                 passData.VolumeTargetPos = Volume.TargetPos;
@@ -783,6 +826,7 @@ namespace UnityEngine.Rendering
                 passData.RingConfigOffset = RingConfig.OffsetA;
                 passData.SampleCount = _estimationParams.SampleCount;
                 passData.WarmUpSampleMultiplier = _estimationParams.WarmUpSampleMultiplier;
+                passData.PunctualLightCandidateCount = _estimationParams.PunctualLightCandidateCount;
                 passData.VolumeVoxelMinSize = Volume.VoxelMinSize;
                 passData.PatchWarpingEnabled = Volume.PatchWarpingEnabled;
                 passData.Zero = _zero;
@@ -920,9 +964,11 @@ namespace UnityEngine.Rendering
             {
                 var shader = data.PunctualLightSamplingShader;
                 var kernelIdx = data.PunctualLightSamplingKernelIndex;
+                cmd.EnableKeyword(shader, data.PunctualLightSamplingTransparencyModeKeyword);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._PunctualLights, punctualLightBuffer);
                 cmd.SetComputeIntParam(shader, ShaderIDs._PunctualLightCount, punctualLightCount);
-                cmd.SetComputeFloatParam(shader, ShaderIDs._FrameIdx, data.FrameIdx);
+                cmd.SetComputeIntParam(shader, ShaderIDs._SamplesPerPunctualLight, (int)SamplesPerPunctualLight);
+                cmd.SetComputeIntParam(shader, ShaderIDs._FrameIdx, (int)data.FrameIdx);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._Samples, data.PunctualLightSamples);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._MaterialEntries, data.World.GetMaterialListBuffer());
                 cmd.SetComputeTextureParam(shader, kernelIdx, ShaderIDs._AlbedoTextures, data.World.GetMaterialAlbedoTextures());
@@ -933,6 +979,7 @@ namespace UnityEngine.Rendering
                 InlineRayTracing.SetTraceScratchBuffer(cmd, shader, kernelIdx, data.TraceScratchBuffer);
                 uint groupCount = DivUp(data.PunctualLightSampleCount, data.PunctualLightSamplingKernelGroupSize);
                 cmd.DispatchCompute(shader, data.PunctualLightSamplingKernelIndex, (int)groupCount, 1, 1);
+                cmd.DisableKeyword(shader, data.PunctualLightSamplingTransparencyModeKeyword);
             }
 
             {
@@ -940,6 +987,7 @@ namespace UnityEngine.Rendering
                 var kernelIdx = data.EstimationKernelIndex;
                 var (dirLightDirection, dirLightIntensity) = GetDirectionalLightUniforms(data.World.GetDirectionalLight());
 
+                cmd.EnableKeyword(shader, data.EstimationTransparencyModeKeyword);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._PunctualLights, punctualLightBuffer);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._PatchAllocationRequestCount, data.PatchAllocationRequestCount);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._PatchAllocationRequests, data.PatchAllocationRequests);
@@ -956,10 +1004,11 @@ namespace UnityEngine.Rendering
                 cmd.SetComputeIntParam(shader, ShaderIDs._VolumeCascadeCount, (int)data.CascadeCount);
                 cmd.SetComputeIntParam(shader, ShaderIDs._SampleCount, (int)data.SampleCount);
                 cmd.SetComputeIntParam(shader, ShaderIDs._WarmUpSampleMultiplier, (int)data.WarmUpSampleMultiplier);
+                cmd.SetComputeIntParam(shader, ShaderIDs._PunctualLightCandidateCount, (int)data.PunctualLightCandidateCount);
                 cmd.SetComputeIntParam(shader, ShaderIDs._MultiBounce, data.MultiBounce ? 1 : 0);
                 cmd.SetComputeIntParam(shader, ShaderIDs._PatchWarping, data.PatchWarpingEnabled ? 1 : 0);
                 cmd.SetComputeFloatParam(shader, ShaderIDs._VolumeVoxelMinSize, data.VolumeVoxelMinSize);
-                cmd.SetComputeFloatParam(shader, ShaderIDs._PunctualLightSampleCount, data.PunctualLightSampleCount);
+                cmd.SetComputeIntParam(shader, ShaderIDs._PunctualLightSampleCount, (int)data.PunctualLightSampleCount);
                 cmd.SetComputeFloatParam(shader, ShaderIDs._ShortHysteresis, data.ShortHysteresis);
                 cmd.SetComputeIntParam(shader, ShaderIDs._RingConfigOffset, (int)data.RingConfigOffset);
                 cmd.SetComputeBufferParam(shader, kernelIdx, ShaderIDs._CellPatchIndices, data.CellPatchIndices);
@@ -981,6 +1030,7 @@ namespace UnityEngine.Rendering
                 InlineRayTracing.SetTraceScratchBuffer(cmd, shader, kernelIdx, data.TraceScratchBuffer);
                 uint groupCount = DivUp(data.PatchCapacity, data.EstimationKernelGroupSize);
                 cmd.DispatchCompute(shader, data.EstimationKernelIndex, (int)groupCount, 1, 1);
+                cmd.DisableKeyword(shader, data.EstimationTransparencyModeKeyword);
             }
         }
 

@@ -905,6 +905,8 @@ namespace UnityEngine.Rendering
                 Lightmapping.bakeCancelled += OnBakeCancelled;
                 Lightmapping.inputExtraction += OnInputExtraction;
                 AssemblyReloadEvents.beforeAssemblyReload += CleanUp;
+                // Without a domain reload on entering play mode the context can outlive every reload, so also release it before the graphics device shuts down.
+                EditorApplication.quitting += CleanUp;
             }
         }
 
@@ -1981,11 +1983,25 @@ namespace UnityEngine.Rendering
             if (Lightmapping.isRunning || AdaptiveProbeVolumes.isRunning || !PrepareBaking(BakeType.ApvOnly, DoProbePlacement, AdditionalGIBakeRequestsManager.GetProbeNormalizationRequests))
                 return false;
 
-            SetAsyncBakeTaskId(Progress.Start("Bake Adaptive Probe Volumes", options: Progress.Options.Synchronous));
-            Progress.RegisterCancelCallback(s_AsyncBakeTaskId, () =>
+            int taskId = Progress.Start("Bake Adaptive Probe Volumes", options: Progress.Options.Synchronous);
+            SetAsyncBakeTaskId(taskId);
+            Progress.RegisterCancelCallback(taskId, () =>
             {
+                // Cancelling the item of a bake that already ended must not touch the current bake
+                if (taskId != s_AsyncBakeTaskId)
+                    return true;
+
                 OnBakeCancelled();
                 EditorApplication.update -= AsyncBakeCallback;
+
+                // The canceled item keeps this callback alive until it is removed, and a synchronous item
+                // cannot be removed from inside its own cancel callback.
+                EditorApplication.delayCall += () =>
+                {
+                    if (Progress.Exists(taskId))
+                        Progress.Remove(taskId);
+                };
+
                 SetAsyncBakeTaskId(-1);
                 return true;
             });

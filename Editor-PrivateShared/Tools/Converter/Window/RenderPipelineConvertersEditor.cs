@@ -176,10 +176,10 @@ namespace UnityEditor.Rendering.Converter
             m_ScrollView = rootVisualElement.Q<ScrollView>("convertersScrollView");
 
             m_ConvertButton = rootVisualElement.Q<Button>("convertButton");
-            m_ConvertButton.RegisterCallback<ClickEvent>(Convert);
+            m_ConvertButton.clicked += Convert;
 
             m_InitButton = rootVisualElement.Q<Button>("initializeButton");
-            m_InitButton.RegisterCallback<ClickEvent>(InitializeAllActiveConverters);
+            m_InitButton.clicked += InitializeAllActiveConverters;
 
             m_ConvertersVisualElements.Clear();
 
@@ -259,13 +259,13 @@ namespace UnityEditor.Rendering.Converter
             m_SourcePipelineDropDown.RegisterCallback<ChangeEvent<string>>((evt) =>
             {
                 m_SourcePipelineIndex = m_SourcePipelineDropDown.index;
-                HideUnhideConverters();
+                ConfigureUI();
             });
 
             m_DestinationPipelineDropDown.RegisterCallback<ChangeEvent<string>>((evt) =>
             {
                 m_DestinationPipelineIndex = m_DestinationPipelineDropDown.index;
-                HideUnhideConverters();
+                ConfigureUI();
             });
 
             ConfigureUI();
@@ -281,17 +281,10 @@ namespace UnityEditor.Rendering.Converter
 
         private bool CanEnableConvert()
         {
-            foreach (var child in currentContainer.children)
+            foreach (var converterVE in selectedConverters)
             {
-                if (m_ConvertersVisualElements.TryGetValue(child, out var ve))
-                {
-                    if (ve.isSelectedAndEnabled &&
-                        ve.state.isInitialized &&
-                        ve.state.selectedPending > 0)
-                    {
-                        return true;
-                    }
-                }
+                if (converterVE.state.isInitialized && converterVE.state.selectedPending > 0)
+                    return true;
             }
 
             return false;
@@ -353,7 +346,7 @@ namespace UnityEditor.Rendering.Converter
             }
         }
 
-        void InitializeAllActiveConverters(ClickEvent evt)
+        void InitializeAllActiveConverters()
         {
             if (EditorApplication.isPlaying) return;
             if (!SaveCurrentSceneAndContinue()) return;
@@ -478,7 +471,7 @@ namespace UnityEditor.Rendering.Converter
             public int items_count;
         }
 
-        void Convert(ClickEvent evt)
+        void Convert()
         {
             if (EditorApplication.isPlaying) return;
 
