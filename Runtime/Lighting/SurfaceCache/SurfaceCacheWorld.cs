@@ -305,14 +305,13 @@ namespace UnityEngine.Rendering
             {
                 public static readonly int _EmissiveTriangles = Shader.PropertyToID("_EmissiveTriangles");
                 public static readonly int _EmissiveTriangleCounter = Shader.PropertyToID("_EmissiveTriangleCounter");
-                public static readonly int _SubmeshInstanceId = Shader.PropertyToID("_SubmeshInstanceId");
-                public static readonly int _SubmeshTriangleCount = Shader.PropertyToID("_SubmeshTriangleCount");
                 public static readonly int _SrcTriangles = Shader.PropertyToID("_SrcTriangles");
                 public static readonly int _SrcTriangleCount = Shader.PropertyToID("_SrcTriangleCount");
                 public static readonly int _DstTriangles = Shader.PropertyToID("_DstTriangles");
                 public static readonly int _DstTriangleCount = Shader.PropertyToID("_DstTriangleCount");
                 public static readonly int _RemovedInstanceIds = Shader.PropertyToID("_RemovedInstanceIds");
-                public static readonly int _RemovedInstanceIdCount = Shader.PropertyToID("_RemovedInstanceIdCount");
+                public static readonly int SurfaceCacheEmissiveTriangleAdditionConstants = Shader.PropertyToID("SurfaceCacheEmissiveTriangleAdditionConstants");
+                public static readonly int SurfaceCacheEmissiveTriangleRemovalConstants = Shader.PropertyToID("SurfaceCacheEmissiveTriangleRemovalConstants");
             }
 
             // Dependencies
@@ -337,6 +336,9 @@ namespace UnityEngine.Rendering
 
             // Temporary buffer used during removal of triangles
             GraphicsBuffer _removedInstanceIds;
+
+            readonly ConstantBuffer<SurfaceCacheEmissiveTriangleAdditionConstants> _additionConstants = new();
+            readonly ConstantBuffer<SurfaceCacheEmissiveTriangleRemovalConstants> _removalConstants = new();
 
             public EmissiveTriangleList(ComputeShader additionShader, ComputeShader removalShader)
             {
@@ -441,7 +443,9 @@ namespace UnityEngine.Rendering
                 cmd.SetComputeBufferParam(_removalShader, _removeKernel, ShaderIDs._DstTriangles, _emissiveTrianglesScratch);
                 cmd.SetComputeBufferParam(_removalShader, _removeKernel, ShaderIDs._DstTriangleCount, _emissiveTriangleCounterScratch);
                 cmd.SetComputeBufferParam(_removalShader, _removeKernel, ShaderIDs._RemovedInstanceIds, _removedInstanceIds);
-                cmd.SetComputeIntParam(_removalShader, ShaderIDs._RemovedInstanceIdCount, removedCount);
+                var constants = new SurfaceCacheEmissiveTriangleRemovalConstants { _RemovedInstanceIdCount = (uint)removedCount };
+                _removalConstants.UpdateData(cmd, constants);
+                _removalConstants.Set(cmd, _removalShader, ShaderIDs.SurfaceCacheEmissiveTriangleRemovalConstants);
                 cmd.DispatchCompute(_removalShader, _removeKernel, GraphicsHelpers.DivUp(_emissiveTriangles.count, _removeGroupSize), 1, 1);
 
                 // Swap scratch and active buffers
@@ -459,8 +463,13 @@ namespace UnityEngine.Rendering
                 foreach (int instanceID in _pendingAdds)
                 {
                     int triangleCount = _submeshInstanceTriangleCounts[instanceID];
-                    cmd.SetComputeIntParam(_additionShader, ShaderIDs._SubmeshInstanceId, instanceID);
-                    cmd.SetComputeIntParam(_additionShader, ShaderIDs._SubmeshTriangleCount, triangleCount);
+                    var constants = new SurfaceCacheEmissiveTriangleAdditionConstants
+                    {
+                        _SubmeshInstanceId = (uint)instanceID,
+                        _SubmeshTriangleCount = (uint)triangleCount,
+                    };
+                    _additionConstants.UpdateData(cmd, constants);
+                    _additionConstants.Set(cmd, _additionShader, ShaderIDs.SurfaceCacheEmissiveTriangleAdditionConstants);
                     cmd.DispatchCompute(_additionShader, _addKernel, GraphicsHelpers.DivUp(triangleCount, _addGroupSize), 1, 1);
                 }
             }
@@ -476,6 +485,8 @@ namespace UnityEngine.Rendering
                 _emissiveTriangleCounter?.Dispose();
                 _emissiveTriangleCounterScratch?.Dispose();
                 _removedInstanceIds?.Dispose();
+                _additionConstants.Release();
+                _removalConstants.Release();
             }
         }
 
@@ -575,6 +586,19 @@ namespace UnityEngine.Rendering
         {
             return _emissiveTriangles.TrackedTriangleCount;
         }
+
+#if UNITY_INCLUDE_TESTS
+        internal List<Vector3> ReadBackMaterialEmissionColors()
+        {
+            using (var cmd = new CommandBuffer())
+            {
+                _materialPool.Build(cmd);
+                Graphics.ExecuteCommandBuffer(cmd);
+            }
+
+            return _materialPool.ReadBackEmissionColors();
+        }
+#endif
 
         public void SetEnvironmentMaterial(Material mat)
         {
@@ -729,11 +753,13 @@ namespace UnityEngine.Rendering
             Mesh mesh,
             Span<MaterialHandle> materials,
             Span<uint> masks,
-            in Matrix4x4 localToWorldMatrix)
+            in Matrix4x4 localToWorldMatrix,
+            int meshLod = 0)
         {
             Debug.Assert(mesh.vertexCount > 0);
             Debug.Assert(mesh.subMeshCount == materials.Length);
             Debug.Assert(mesh.subMeshCount == masks.Length);
+            Debug.Assert(meshLod >= 0 && meshLod < mesh.lodCount);
 
             Span<uint> validMasks = stackalloc uint[mesh.subMeshCount];
             Span<uint> materialIndices = stackalloc uint[mesh.subMeshCount];
@@ -753,13 +779,13 @@ namespace UnityEngine.Rendering
             Span<int> subMeshTriangleCounts = stackalloc int[mesh.subMeshCount];
             for (int i = 0; i < subMeshTriangleCounts.Length; ++i)
             {
-                uint indexCount = mesh.GetIndexCount(i);
+                uint indexCount = mesh.GetIndexCount(i, meshLod);
                 Debug.Assert(indexCount % 3 == 0, "Mesh should contain triangles.");
                 subMeshTriangleCounts[i] = (int)(indexCount / 3);
             }
 
             InstanceHandle instance = _instanceHandleSet.Add();
-            _rayTracingAccelerationStructure.AddInstance(instance.Value, mesh, localToWorldMatrix, validMasks, materialIndices, isOpaque, 0);
+            _rayTracingAccelerationStructure.AddInstance(instance.Value, mesh, localToWorldMatrix, validMasks, materialIndices, isOpaque, 0, meshLod);
             TrackInstance(instance, subMeshTriangleCounts, materials);
             return instance;
         }
